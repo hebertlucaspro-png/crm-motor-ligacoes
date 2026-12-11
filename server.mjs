@@ -164,11 +164,7 @@ class Sessao {
         this.whatsapp = 'conectado'; this.qr = null;
         this.numero = (sock.user?.id || '').split(':')[0].split('@')[0] || null;
         this.log('Número conectado' + (this.numero ? ' (+' + this.numero + ')' : ''));
-        try {
-          this.voip = new VoipClient({ authDir: this.dir });
-          await this.voip.attach(sock);
-          this.log('Motor de voz pronto');
-        } catch (e) { this.voip = null; this.log('Motor de voz falhou: ' + (e?.message || e)); }
+        // O motor de voz (WASM do WhatsApp + threads) é pesado: só liga na hora da chamada e sai depois (cabe nos 512 MB).
         this.mandar(this.estado());
         this.agendarSalvar();
       }
@@ -206,9 +202,18 @@ class Sessao {
   async ligar(numero, aba) {
     const d = String(numero || '').replace(/\D/g, '');
     if (d.length < 12) throw new Error('Número inválido. Use DDI + DDD + número, ex.: 5512997652312');
-    if (this.whatsapp !== 'conectado' || !this.voip) throw new Error('Conecte o WhatsApp antes de ligar.');
+    if (this.whatsapp !== 'conectado' || !this.sock) throw new Error('Conecte o WhatsApp antes de ligar.');
     if (this.chamada || this.ligando) throw new Error('Já existe uma ligação em andamento.');
     this.ligando = true;
+    clearTimeout(this.timerVoz);
+    if (!this.voip) {
+      try {
+        memoria('antes do motor de voz');
+        this.voip = new VoipClient({ authDir: this.dir });
+        await this.voip.attach(this.sock);
+        memoria('motor de voz pronto');
+      } catch (e) { this.voip = null; this.ligando = false; throw new Error('Motor de voz falhou: ' + (e?.message || e)); }
+    }
     this.dona = aba; this.enviado = 0; this.pico = 0;
     this.status('chamando'); this.log('Chamada chamando +' + d);
     let call;
@@ -227,6 +232,10 @@ class Sessao {
       this.chamada = null; this.dona = null;
       this.status('encerrou', motivo || 'hangup');
       this.statusChamada = null; this.mandar(this.estado());
+      memoria('fim da chamada');
+      // solta o motor de voz 2 min depois (se não vier outra ligação), para devolver a memória
+      clearTimeout(this.timerVoz);
+      this.timerVoz = setTimeout(() => { if (!this.chamada && !this.ligando) { try { this.voip?.detach(); } catch { /* */ } this.voip = null; memoria('motor de voz liberado'); } }, 120000);
     });
   }
 
@@ -315,4 +324,6 @@ wss.on('connection', (ws, req) => {
   });
 });
 
+function memoria(onde) { const m = process.memoryUsage(); console.log(`[memória] ${onde}: rss ${Math.round(m.rss/1e6)} MB, heap ${Math.round(m.heapUsed/1e6)} MB, externa ${Math.round((m.external+m.arrayBuffers)/1e6)} MB`); }
+setInterval(() => memoria('a cada minuto'), 60000);
 servidor.listen(PORTA, () => console.log(`Motor de ligações em http://localhost:${PORTA}  (WebSocket em /ws)`));
