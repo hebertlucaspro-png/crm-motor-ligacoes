@@ -124,7 +124,7 @@ class Sessao {
   }
 
   /** grava a sessão no Supabase alguns segundos depois de mudar (junta várias mudanças numa gravação) */
-  agendarSalvar() { clearTimeout(this.timerSalvar); this.timerSalvar = setTimeout(() => salvarNuvem(this).catch(() => {}), 4000); }
+  agendarSalvar() { clearTimeout(this.timerSalvar); this.timerSalvar = setTimeout(() => salvarNuvem(this).catch(() => {}), 15000); }   // junta as mudanças (menos memória)
 
   /** chamado a cada login de uma aba: se o motor reiniciou, traz a sessão do Supabase e reconecta sozinho */
   async aoEntrar(token) {
@@ -143,7 +143,14 @@ class Sessao {
     this.whatsapp = 'conectando'; this.mandar(this.estado());
     const { state, saveCreds } = await useMultiFileAuthState(this.dir);
     const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
-    const sock = makeWASocket({ auth: state, version, logger: silencioso, browser: Browsers.windows('CRM Consórcio'), markOnlineOnConnect: false, syncFullHistory: false });
+    // Memória (Render grátis = 512 MB): o motor só faz chamadas, então NÃO baixa histórico, mensagens nem prévias de link.
+    // Sem isso, ao ler o QR o WhatsApp manda o histórico do celular e o processo estoura a memória.
+    const sock = makeWASocket({
+      auth: state, version, logger: silencioso, browser: Browsers.windows('CRM Consórcio'),
+      markOnlineOnConnect: false, syncFullHistory: false, shouldSyncHistoryMessage: () => false,
+      generateHighQualityLinkPreview: false, emitOwnEvents: false, fireInitQueries: false,
+      getMessage: async () => undefined
+    });
     this.sock = sock;
     sock.ev.on('creds.update', async () => { await saveCreds(); this.agendarSalvar(); });
     sock.ev.on('connection.update', async (u) => {
