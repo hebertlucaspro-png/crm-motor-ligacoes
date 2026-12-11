@@ -1,0 +1,16 @@
+{
+  "name": "motor-ligacoes",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Motor de ligações pelo WhatsApp do vendedor (CRM Consórcio). Liga, leva o áudio para a aba do CRM e de volta.",
+  "engines": { "node": ">=20" },
+  "scripts": { "start": "node server.mjs" },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.0-rc11",
+    "baileys-caller": "github:Jpans-Co-Ltd/baileys-caller",
+    "pino": "^9.5.0",
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.0"
+  }
+}
