@@ -129,8 +129,12 @@ class Sessao {
   /** chamado a cada login de uma aba: se o motor reiniciou, traz a sessão do Supabase e reconecta sozinho */
   async aoEntrar(token) {
     this.token = token;
-    if (this.sock) { this.agendarSalvar(); return; }
-    if (this.temSessaoSalva() || await restaurarNuvem(this)) { this.log('Sessão do WhatsApp recuperada, reconectando…'); await this.iniciar(); }
+    // já conectado, conectando ou com reconexão marcada: não abre outra conexão (duas conexões com a mesma sessão derrubam uma à outra)
+    if (this.sock || this.iniciando || this.timerReconectar) { if (this.sock) this.agendarSalvar(); return; }
+    if (this.temSessaoSalva() || await restaurarNuvem(this)) {
+      if (this.sock || this.iniciando || this.timerReconectar) return;
+      this.log('Sessão do WhatsApp recuperada, reconectando…'); await this.iniciar();
+    }
   }
 
   log(t) { const linha = `${hora()} · ${t}`; this.logs.unshift(linha); this.logs.length = Math.min(this.logs.length, 60); this.mandar({ tipo: 'log', linha }); }
@@ -138,8 +142,21 @@ class Sessao {
   estado() { return { tipo: 'estado', whatsapp: this.whatsapp, numero: this.numero, chamada: this.statusChamada, logs: this.logs.slice(0, 20) }; }
   temSessaoSalva() { return fs.existsSync(path.join(this.dir, 'creds.json')); }
 
-  async iniciar() {
-    if (this.sock) return;
+  iniciar() {
+    if (this.sock) return Promise.resolve();
+    if (this.iniciando) return this.iniciando;
+    clearTimeout(this.timerReconectar); this.timerReconectar = null;
+    this.iniciando = this.abrir().finally(() => { this.iniciando = null; });
+    return this.iniciando;
+  }
+
+  /** reconecta uma vez só, com espera crescente (evita o loop de "conexão caiu") */
+  reconectar(ms) {
+    if (this.timerReconectar || this.sock || this.iniciando) return;
+    this.timerReconectar = setTimeout(() => { this.timerReconectar = null; this.iniciar().catch((e) => this.log('Erro ao reconectar: ' + e.message)); }, ms);
+  }
+
+  async abrir() {
     this.whatsapp = 'conectando'; this.mandar(this.estado());
     const { state, saveCreds } = await useMultiFileAuthState(this.dir);
     const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
@@ -154,6 +171,7 @@ class Sessao {
     this.sock = sock;
     sock.ev.on('creds.update', async () => { await saveCreds(); this.agendarSalvar(); });
     sock.ev.on('connection.update', async (u) => {
+      if (this.sock !== sock) return;   // eventos de uma conexão antiga: ignora
       if (u.qr) {
         this.whatsapp = 'qr';
         this.qr = await QRCode.toDataURL(u.qr, { margin: 1, width: 320 });
@@ -161,7 +179,7 @@ class Sessao {
         this.log('QR Code pronto: leia no WhatsApp do celular');
       }
       if (u.connection === 'open') {
-        this.whatsapp = 'conectado'; this.qr = null;
+        this.whatsapp = 'conectado'; this.qr = null; this.falhas = 0;
         this.numero = (sock.user?.id || '').split(':')[0].split('@')[0] || null;
         this.log('Número conectado' + (this.numero ? ' (+' + this.numero + ')' : ''));
         // O motor de voz (WASM do WhatsApp + threads) é pesado: só liga na hora da chamada e sai depois (cabe nos 512 MB).
@@ -180,8 +198,11 @@ class Sessao {
           this.mandar(this.estado());
         } else {
           this.whatsapp = 'conectando'; this.mandar(this.estado());
-          this.log('Conexão caiu, reconectando…');
-          setTimeout(() => this.iniciar().catch((e) => this.log('Erro ao reconectar: ' + e.message)), 3000);
+          this.falhas = (this.falhas || 0) + 1;
+          const espera = Math.min(60000, 3000 * 2 ** Math.min(this.falhas - 1, 4));   // 3 s, 6 s, 12 s… até 1 min
+          this.log(`Conexão caiu (código ${cod ?? '?'}), reconectando em ${Math.round(espera / 1000)} s…`);
+          console.log('[whatsapp] conexão caiu', this.id, cod, u.lastDisconnect?.error?.message);
+          this.reconectar(espera);
         }
       }
     });
@@ -191,6 +212,7 @@ class Sessao {
     await this.desligar();
     try { await this.sock?.logout(); } catch { /* */ }
     try { this.voip?.detach(); } catch { /* */ }
+    clearTimeout(this.timerReconectar); this.timerReconectar = null;
     this.sock = null; this.voip = null;
     fs.rmSync(this.dir, { recursive: true, force: true });
     await apagarNuvem(this);
@@ -312,8 +334,9 @@ wss.on('connection', (ws, req) => {
       else if (m.tipo === 'bipe') s.bipe();
       else if (m.tipo === 'mudo' && s.chamada) s.chamada.mute(!!m.valor);
     } catch (e) {
-      if (m.tipo === 'ligar' && s) { s.chamada = null; s.dona = null; s.status('encerrou', 'erro'); s.statusChamada = null; }
+      console.log('[erro]', m.tipo, e?.message || e);
       erro(e?.message || String(e));
+      if (m.tipo === 'ligar' && s) { s.log('Erro ao ligar: ' + (e?.message || e)); s.chamada = null; s.dona = null; s.status('encerrou', 'erro'); s.statusChamada = null; }
     }
   });
   ws.on('close', () => {
